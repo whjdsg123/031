@@ -1,14 +1,39 @@
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, date
 from typing import List, Optional
 from sqlalchemy.orm import Session
 from models.order import Order, OrderItem
 from models.dish import Dish
 from models.user import User
+from models.todo import Todo
 from config import Config
 
 class OrderService:
     def __init__(self, db: Session):
         self.db = db
+        self._notification_service = None
+        self._todo_service = None
+        self._budget_service = None
+    
+    @property
+    def notification_service(self):
+        if self._notification_service is None:
+            from services.notification_service import NotificationService
+            self._notification_service = NotificationService(self.db)
+        return self._notification_service
+    
+    @property
+    def todo_service(self):
+        if self._todo_service is None:
+            from services.todo_service import TodoService
+            self._todo_service = TodoService(self.db)
+        return self._todo_service
+    
+    @property
+    def budget_service(self):
+        if self._budget_service is None:
+            from services.budget_service import BudgetService
+            self._budget_service = BudgetService(self.db)
+        return self._budget_service
     
     def generate_order_number(self) -> str:
         """生成订单编号"""
@@ -70,7 +95,73 @@ class OrderService:
         self.db.commit()
         self.db.refresh(order)
         
+        # 自动冻结预算
+        self._freeze_budget_for_order(order)
+        
+        # 自动创建订单通知
+        self._create_order_notifications(order)
+        
+        # 自动为订单项创建待办事项（分配给可用厨师）
+        self._create_todos_for_order(order)
+        
         return order
+    
+    def _freeze_budget_for_order(self, order: Order):
+        """自动冻结订单预算"""
+        for item in order.items:
+            try:
+                self.budget_service.freeze_budget_for_order_item(item)
+            except ValueError as e:
+                import logging
+                logger = logging.getLogger(__name__)
+                logger.warning(f"预算冻结失败: {e}")
+    
+    def _create_order_notifications(self, order: Order):
+        """为新订单创建通知"""
+        # 获取所有活跃的厨师
+        active_chefs = self.db.query(User).filter(
+            User.is_active == True
+        ).all()
+        
+        for chef in active_chefs:
+            self.notification_service.create_notification(
+                user_id=chef.id,
+                notification_type='new_order',
+                title=f'新订单：{order.order_number}',
+                message=f"桌号 {order.table_number} 有新订单。"
+                       f"总金额：¥{order.total_amount:.2f}，"
+                       f"预计出餐时间：{order.estimated_ready_time.strftime('%H:%M') if order.estimated_ready_time else '未设置'}。"
+                       f"备注：{order.notes or '无'}",
+                reference_type='order',
+                reference_id=order.id,
+                priority=2 if order.notes else 1
+            )
+    
+    def _create_todos_for_order(self, order: Order):
+        """为订单项创建待办事项"""
+        # 获取所有可用厨师
+        available_chefs = self.db.query(User).filter(
+            User.is_active == True,
+            User.chef_level.in_(['junior', 'senior', 'head'])
+        ).all()
+        
+        if not available_chefs:
+            return
+        
+        # 简单的轮询分配策略
+        chef_index = 0
+        num_chefs = len(available_chefs)
+        
+        for item in order.items:
+            chef = available_chefs[chef_index % num_chefs]
+            chef_index += 1
+            
+            try:
+                self.todo_service.create_order_todo(item, chef.id)
+            except Exception as e:
+                import logging
+                logger = logging.getLogger(__name__)
+                logger.warning(f"创建待办事项失败: {e}")
     
     def get_order_by_number(self, order_number: str) -> Optional[Order]:
         """根据订单号获取订单"""
@@ -115,6 +206,14 @@ class OrderService:
         self.db.commit()
         self.db.refresh(order_item)
         
+        # 自动更新待办事项状态
+        self.todo_service.update_todo_status_by_reference(
+            'order_item', order_item.id, chef_id, 'in_progress'
+        )
+        
+        # 发送通知
+        self._send_order_status_notification(order_item, '备菜中')
+        
         return order_item
     
     def start_cooking(self, order_item_id: int) -> OrderItem:
@@ -133,6 +232,9 @@ class OrderService:
         
         self.db.commit()
         self.db.refresh(order_item)
+        
+        # 发送通知
+        self._send_order_status_notification(order_item, '烹饪中')
         
         return order_item
     
@@ -154,7 +256,35 @@ class OrderService:
         self.db.commit()
         self.db.refresh(order_item)
         
+        # 自动完成待办事项
+        if order_item.assigned_chef_id:
+            self.todo_service.update_todo_status_by_reference(
+                'order_item', order_item.id, order_item.assigned_chef_id, 'completed'
+            )
+        
+        # 发送通知
+        self._send_order_status_notification(order_item, '已出餐')
+        
         return order_item
+    
+    def _send_order_status_notification(self, order_item: OrderItem, status_text: str):
+        """发送订单状态变更通知"""
+        if not order_item.assigned_chef_id:
+            return
+        
+        order = order_item.order
+        dish = order_item.dish
+        
+        self.notification_service.create_notification(
+            user_id=order_item.assigned_chef_id,
+            notification_type='order_status',
+            title=f"订单更新：{order.order_number} - {dish.name}",
+            message=f"菜品【{dish.name}】状态已更新为【{status_text}】。"
+                   f"订单：{order.order_number}，桌号：{order.table_number}。",
+            reference_type='order_item',
+            reference_id=order_item.id,
+            priority=1
+        )
     
     def deliver_order(self, order_id: int) -> Order:
         """订单送达"""

@@ -54,3 +54,14 @@ class Config:
         'fryer': '炸锅',
         'grill': '烤架'
     }
+    
+    # 新菜查重配置
+    DISH_DUPLICATE_WARNING_THRESHOLD = 0.7  # 查重警告阈值（70%）
+    DISH_DUPLICATE_BLOCK_THRESHOLD = 0.9  # 查重阻止阈值（90%）
+    
+    # 通知提醒配置
+    NOTIFICATION_URGENT_MINUTES = 10  # 紧急催菜时间（分钟）
+    NOTIFICATION_MEAL_PREP_DEADLINE_MINUTES = 30  # 备餐截止提醒时间（分钟）
+    NOTIFICATION_EQUIPMENT_REMINDER_MINUTES = 15  # 设备预约提醒时间（分钟）
+    NOTIFICATION_LOW_STOCK_REPEAT_MINUTES = 30  # 低库存重复提醒间隔（分钟）
+    NOTIFICATION_BUDGET_WARNING_REPEAT_HOURS = 1  # 预算预警重复提醒间隔（小时）

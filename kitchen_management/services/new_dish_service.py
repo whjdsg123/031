@@ -10,6 +10,22 @@ from config import Config
 class NewDishService:
     def __init__(self, db: Session):
         self.db = db
+        self._notification_service = None
+        self._todo_service = None
+    
+    @property
+    def notification_service(self):
+        if self._notification_service is None:
+            from services.notification_service import NotificationService
+            self._notification_service = NotificationService(self.db)
+        return self._notification_service
+    
+    @property
+    def todo_service(self):
+        if self._todo_service is None:
+            from services.todo_service import TodoService
+            self._todo_service = TodoService(self.db)
+        return self._todo_service
     
     def generate_proposal_number(self) -> str:
         """生成新菜提案编号"""
@@ -81,9 +97,15 @@ class NewDishService:
         
         return proposal
     
-    def submit_proposal(self, proposal_id: int) -> NewDishProposal:
+    def submit_proposal(self, proposal_id: int, force_submit: bool = False,
+                        operator_id: int = None) -> NewDishProposal:
         """
         提交新菜提案（进入审核流程）
+        
+        Args:
+            proposal_id: 提案ID
+            force_submit: 是否强制提交（只有行政总厨可以）
+            operator_id: 操作人ID（用于验证强制提交权限）
         """
         proposal = self.db.query(NewDishProposal).filter(
             NewDishProposal.id == proposal_id
@@ -100,12 +122,41 @@ class NewDishService:
         proposal.similarity_score = similarity_score
         proposal.duplicate_check_result = duplicate_details
         
+        # 检查是否需要阻止提交
+        if similarity_score >= Config.DISH_DUPLICATE_BLOCK_THRESHOLD:
+            if not force_submit:
+                raise ValueError(
+                    f"查重相似度达到 {similarity_score:.0%}，超过阻止阈值 {Config.DISH_DUPLICATE_BLOCK_THRESHOLD:.0%}。"
+                    f"检测到高度相似的菜品/提案：{duplicate_details}。"
+                    f"如需强制提交，请联系行政总厨。"
+                )
+            else:
+                # 强制提交需要验证用户权限
+                if operator_id:
+                    operator = self.db.query(User).filter(User.id == operator_id).first()
+                    if not operator or operator.chef_level != 'executive':
+                        raise ValueError(
+                            "只有行政总厨可以强制提交高度相似的菜品提案。"
+                            f"检测到相似度：{similarity_score:.0%}"
+                        )
+        
+        # 检查警告阈值
+        if similarity_score >= Config.DISH_DUPLICATE_WARNING_THRESHOLD:
+            # 记录警告，但允许提交
+            proposal.duplicate_check_result += " (警告：相似度较高，请审核时注意)"
+        
         # 更新状态
         proposal.status = 'submitted'
         proposal.submitted_at = datetime.utcnow()
         
         self.db.commit()
         self.db.refresh(proposal)
+        
+        # 自动发送新菜审核通知
+        self.notification_service.send_new_dish_review_notification(proposal)
+        
+        # 自动创建审核待办事项
+        self.todo_service.create_new_dish_review_todo(proposal)
         
         return proposal
     

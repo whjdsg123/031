@@ -10,6 +10,22 @@ from config import Config
 class BudgetService:
     def __init__(self, db: Session):
         self.db = db
+        self._notification_service = None
+        self._todo_service = None
+    
+    @property
+    def notification_service(self):
+        if self._notification_service is None:
+            from services.notification_service import NotificationService
+            self._notification_service = NotificationService(self.db)
+        return self._notification_service
+    
+    @property
+    def todo_service(self):
+        if self._todo_service is None:
+            from services.todo_service import TodoService
+            self._todo_service = TodoService(self.db)
+        return self._todo_service
     
     def get_or_create_daily_budget(self, category: str, budget_date: date = None,
                                      daily_allocated: float = 0.0) -> Budget:
@@ -320,10 +336,35 @@ class BudgetService:
         """
         检查预算预警
         """
+        from models.user import User
+        
         usage_percentage = budget.get_usage_percentage()
         if usage_percentage >= Config.BUDGET_WARNING_THRESHOLD * 100:
-            # 这里可以集成通知服务发送预算预警
-            pass
+            # 发送通知
+            self.notification_service.send_budget_warning_notification(budget)
+            
+            # 创建待办事项（给行政总厨）
+            executive_chefs = self.db.query(User).filter(
+                User.chef_level == 'executive',
+                User.is_active == True
+            ).all()
+            
+            for chef in executive_chefs:
+                self.todo_service.create_todo(
+                    user_id=chef.id,
+                    title=f"预算预警：{budget.category} 类别",
+                    description=f"【{budget.category}】类别今日预算使用已达预警线。\n"
+                               f"日期：{budget.budget_date.strftime('%Y-%m-%d')}\n"
+                               f"分配预算：¥{budget.daily_allocated:.2f}\n"
+                               f"已使用：¥{budget.daily_used:.2f}\n"
+                               f"已冻结：¥{budget.daily_frozen:.2f}\n"
+                               f"可用预算：¥{budget.get_available_budget():.2f}\n"
+                               f"使用比例：{usage_percentage:.1f}%",
+                    priority=3,
+                    category='预算管理',
+                    reference_type='budget',
+                    reference_id=budget.id
+                )
     
     def get_budget_transactions(self, budget_id: int,
                                   start_date: Optional[datetime] = None,

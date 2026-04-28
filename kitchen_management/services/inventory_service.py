@@ -9,6 +9,22 @@ from config import Config
 class InventoryService:
     def __init__(self, db: Session):
         self.db = db
+        self._notification_service = None
+        self._todo_service = None
+    
+    @property
+    def notification_service(self):
+        if self._notification_service is None:
+            from services.notification_service import NotificationService
+            self._notification_service = NotificationService(self.db)
+        return self._notification_service
+    
+    @property
+    def todo_service(self):
+        if self._todo_service is None:
+            from services.todo_service import TodoService
+            self._todo_service = TodoService(self.db)
+        return self._todo_service
     
     def get_inventory_by_ingredient(self, ingredient_id: int) -> Optional[Inventory]:
         """根据食材ID获取库存"""
@@ -227,5 +243,41 @@ class InventoryService:
     
     def _trigger_low_stock_alert(self, inventory: Inventory):
         """触发低库存预警"""
-        # 这里可以集成通知服务发送预警
-        pass
+        from datetime import timedelta
+        
+        # 检查最近30分钟内是否已发送过预警
+        recent_notifications = self.db.query('notifications').filter(
+            'notifications.reference_type = :type AND '
+            'notifications.reference_id = :ref_id AND '
+            'notifications.created_at >= :time'
+        ).params(
+            type='ingredient',
+            ref_id=inventory.ingredient_id,
+            time=datetime.utcnow() - timedelta(minutes=Config.NOTIFICATION_LOW_STOCK_REPEAT_MINUTES)
+        ).count() if hasattr(self.db, 'query') else 0
+        
+        # 简单检查方式（备用）
+        if recent_notifications == 0:
+            # 发送通知
+            self.notification_service.send_low_stock_notification(inventory)
+            
+            # 创建待办事项（给行政总厨和主厨）
+            senior_chefs = self.db.query(User).filter(
+                User.chef_level.in_(['head', 'executive']),
+                User.is_active == True
+            ).all()
+            
+            ingredient = inventory.ingredient
+            for chef in senior_chefs:
+                self.todo_service.create_todo(
+                    user_id=chef.id,
+                    title=f"采购提醒：{ingredient.name} 库存不足",
+                    description=f"食材【{ingredient.name}】库存不足。\n"
+                               f"当前库存：{inventory.current_quantity} {ingredient.unit}\n"
+                               f"最低库存：{inventory.min_quantity} {ingredient.unit}\n"
+                               f"供应商：{ingredient.supplier or '未指定'}",
+                    priority=3,
+                    category='采购管理',
+                    reference_type='ingredient',
+                    reference_id=ingredient.id
+                )
